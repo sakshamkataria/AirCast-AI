@@ -318,7 +318,6 @@ def build_window(
 # Model loading and inference
 # -----------------------------------------------------------------------------
 
-@st.cache_resource(show_spinner=False)
 def load_model_from_folder(model_folder: str, expected_type: str) -> tuple[dict | None, str]:
     """Load one of the exported Final_Models/GRU or Final_Models/MLP bundles."""
     folder = Path(model_folder)
@@ -409,7 +408,6 @@ def load_model_from_folder(model_folder: str, expected_type: str) -> tuple[dict 
         return None, f"{expected_type.upper()} could not be loaded: {exc}"
 
 
-@st.cache_resource(show_spinner=False)
 def load_available_models(model_root: str) -> tuple[dict, dict]:
     """Load both final models independently; one may still load if the other fails."""
     bundles = {}
@@ -946,23 +944,50 @@ def render_historical_tab(model_bundle: dict | None) -> None:
 # Model archive extraction
 # -----------------------------------------------------------------------------
 
-def prepare_model_archive() -> None:
-    """Extract the user-uploaded model bundle ZIP into models/ at app startup."""
+def prepare_model_archive() -> dict:
+    """Extract GRU/MLP artefacts from the repository ZIP, tolerating wrapper folders."""
+    info = {
+        "archive_path": str(MODEL_ARCHIVE),
+        "archive_found": MODEL_ARCHIVE.exists(),
+        "archive_size_bytes": MODEL_ARCHIVE.stat().st_size if MODEL_ARCHIVE.exists() else 0,
+        "zip_entries": [],
+        "extracted_files": [],
+        "error": None,
+    }
     if not MODEL_ARCHIVE.exists():
-        return
+        return info
 
     MODEL_DIR.mkdir(parents=True, exist_ok=True)
+    allowed_files = {"model.pth", "feature_scaler.pkl", "target_scaler.pkl", "metadata.json"}
     try:
         with zipfile.ZipFile(MODEL_ARCHIVE, "r") as archive:
-            # The project-generated archive contains only GRU/ and MLP/ folders.
-            # Reject paths that could write outside the models directory.
-            for member in archive.infolist():
-                member_path = Path(member.filename)
-                if member_path.is_absolute() or ".." in member_path.parts:
-                    raise ValueError("The model ZIP contains an unsafe file path.")
-            archive.extractall(MODEL_DIR)
+            members = archive.infolist()
+            info["zip_entries"] = [m.filename for m in members if not m.is_dir()]
+            for member in members:
+                if member.is_dir():
+                    continue
+                # Accept GRU/file, MLP/file, or any wrapper/GRU/file structure.
+                parts = Path(member.filename).parts
+                model_index = next(
+                    (i for i, part in enumerate(parts) if part.upper() in {"GRU", "MLP"}),
+                    None,
+                )
+                if model_index is None or model_index + 1 >= len(parts):
+                    continue
+                model_name = parts[model_index].upper()
+                filename = Path(parts[-1]).name
+                if filename not in allowed_files:
+                    continue
+                destination = MODEL_DIR / model_name / filename
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                with archive.open(member, "r") as source, destination.open("wb") as target:
+                    target.write(source.read())
+                info["extracted_files"].append(str(destination.relative_to(APP_DIR)))
     except zipfile.BadZipFile as exc:
-        raise RuntimeError("AirCastAI_Models.zip is not a valid ZIP archive.") from exc
+        info["error"] = f"AirCastAI_Models.zip is not a valid ZIP archive: {exc}"
+    except Exception as exc:
+        info["error"] = f"Model ZIP extraction failed: {type(exc).__name__}: {exc}"
+    return info
 
 
 # -----------------------------------------------------------------------------
@@ -973,11 +998,9 @@ def main() -> None:
     st.title("🌫️ AirCast AI")
     st.caption("Hourly PM2.5 forecasting dashboard | Mumbai")
 
-    try:
-        prepare_model_archive()
-    except Exception as exc:
-        st.error(f"Could not prepare the uploaded model archive: {exc}")
-
+    archive_info = prepare_model_archive()
+    if archive_info.get("error"):
+        st.error(archive_info["error"])
     model_bundles, model_statuses = load_available_models(str(MODEL_DIR))
     model_bundle = None
     with st.sidebar:
@@ -998,6 +1021,19 @@ def main() -> None:
             st.warning("No trained model bundles loaded. The app will use the persistence baseline.")
             for name, status in model_statuses.items():
                 st.caption(status)
+            with st.expander("Model loading diagnostics", expanded=True):
+                st.write("**Model ZIP found:**", archive_info.get("archive_found"))
+                st.write("**ZIP path:**", archive_info.get("archive_path"))
+                st.write("**ZIP size:**", f"{archive_info.get('archive_size_bytes', 0):,} bytes")
+                extracted = archive_info.get("extracted_files", [])
+                st.write("**Extracted model files:**")
+                st.code("\n".join(extracted) if extracted else "No recognised GRU/MLP artefact files were extracted.")
+                st.write("**Archive contents:**")
+                entries = archive_info.get("zip_entries", [])
+                st.code("\n".join(entries) if entries else "Archive not found or empty.")
+                st.write("**Load results:**")
+                for name, status in model_statuses.items():
+                    st.write(f"- {name}: {status}")
         st.markdown("---")
         st.markdown("**Forecast horizons**")
         st.write("+1, +3, +6, +12 and +24 hours")
