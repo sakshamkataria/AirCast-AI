@@ -105,6 +105,10 @@ class MultiHorizonMLP(nn.Module):
     ) -> None:
         super().__init__()
         self.network = nn.Sequential(
+            # The trained MLP checkpoint was saved with Flatten at index 0.
+            # Keeping this layer preserves its original state_dict key names:
+            # network.1, network.4 and network.7.
+            nn.Flatten(),
             nn.Linear(input_size * sequence_length, hidden1),
             nn.ReLU(),
             nn.Dropout(dropout),
@@ -115,7 +119,7 @@ class MultiHorizonMLP(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.network(x.reshape(x.shape[0], -1))
+        return self.network(x)
 
 
 # -----------------------------------------------------------------------------
