@@ -1007,33 +1007,54 @@ def main() -> None:
         st.header("AirCast AI")
         st.caption("Data source and model status")
         if model_bundles:
-            default_index = 0 if "GRU" in model_bundles else 0
+            # Prefer GRU by default, but make every successfully loaded model selectable.
+            model_options = list(model_bundles.keys())
+            default_index = model_options.index("GRU") if "GRU" in model_options else 0
             selected_model_name = st.selectbox(
                 "Forecasting model",
-                options=list(model_bundles.keys()),
+                options=model_options,
                 index=default_index,
                 help="Choose the final GRU or MLP model. Both use the same input features and forecast horizons.",
             )
             model_bundle = model_bundles[selected_model_name]
             st.success(f"{selected_model_name} model loaded successfully")
-            st.caption("Available models: " + ", ".join(model_bundles.keys()))
+            st.caption("Available models: " + ", ".join(model_options))
+            if len(model_options) < 2:
+                missing_names = [name for name in ["GRU", "MLP"] if name not in model_bundles]
+                st.warning(
+                    "Only " + ", ".join(model_options) + " loaded. "
+                    + ", ".join(missing_names) + " did not load. See diagnostics below."
+                )
         else:
             st.warning("No trained model bundles loaded. The app will use the persistence baseline.")
-            for name, status in model_statuses.items():
-                st.caption(status)
-            with st.expander("Model loading diagnostics", expanded=True):
-                st.write("**Model ZIP found:**", archive_info.get("archive_found"))
-                st.write("**ZIP path:**", archive_info.get("archive_path"))
-                st.write("**ZIP size:**", f"{archive_info.get('archive_size_bytes', 0):,} bytes")
-                extracted = archive_info.get("extracted_files", [])
-                st.write("**Extracted model files:**")
-                st.code("\n".join(extracted) if extracted else "No recognised GRU/MLP artefact files were extracted.")
-                st.write("**Archive contents:**")
-                entries = archive_info.get("zip_entries", [])
-                st.code("\n".join(entries) if entries else "Archive not found or empty.")
-                st.write("**Load results:**")
-                for name, status in model_statuses.items():
-                    st.write(f"- {name}: {status}")
+
+        # Always expose diagnostics, including when one model loaded and another failed.
+        with st.expander(
+            "Model loading diagnostics",
+            expanded=("MLP" not in model_bundles or "GRU" not in model_bundles),
+        ):
+            st.write("**Model ZIP found:**", archive_info.get("archive_found"))
+            st.write("**ZIP path:**", archive_info.get("archive_path"))
+            st.write("**ZIP size:**", f"{archive_info.get('archive_size_bytes', 0):,} bytes")
+            if archive_info.get("error"):
+                st.error(archive_info["error"])
+            st.write("**Extracted model files:**")
+            extracted = archive_info.get("extracted_files", [])
+            st.code("\n".join(extracted) if extracted else "No recognised GRU/MLP artefact files were extracted.")
+            st.write("**Archive contents:**")
+            entries = archive_info.get("zip_entries", [])
+            st.code("\n".join(entries) if entries else "Archive not found or empty.")
+            st.write("**Individual model load results:**")
+            for name in ["GRU", "MLP"]:
+                status = model_statuses.get(name, "No status returned.")
+                if name in model_bundles:
+                    st.success(f"{name}: {status}")
+                else:
+                    st.error(f"{name}: {status}")
+            for name in ["GRU", "MLP"]:
+                folder = MODEL_DIR / name
+                present = sorted(p.name for p in folder.iterdir() if p.is_file()) if folder.exists() else []
+                st.caption(f"Files currently in models/{name}/: " + (", ".join(present) if present else "none"))
         st.markdown("---")
         st.markdown("**Forecast horizons**")
         st.write("+1, +3, +6, +12 and +24 hours")
