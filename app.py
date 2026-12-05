@@ -8,7 +8,10 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-import altair as alt
+import matplotlib
+matplotlib.use("Agg")  # Non-interactive backend for Streamlit Cloud
+import matplotlib.dates as mdates
+import matplotlib.pyplot as plt
 import joblib
 import numpy as np
 import pandas as pd
@@ -446,51 +449,36 @@ def render_forecast(
     c2.metric("+6 hours", f"{predictions[2]:.2f} µg/m³")
     c3.metric("+24 hours", f"{predictions[4]:.2f} µg/m³")
     st.dataframe(forecast_df, hide_index=True, use_container_width=True)
-    # Build an explicit Altair chart instead of relying on Streamlit's
-    # automatic Series/DataFrame chart inference. Markers keep a constant
-    # persistence forecast visible as five distinct horizon points.
-    # Use simple internal field names. Dots and special characters in Altair
-    # shorthand field names can be interpreted as nested-field paths, which can
-    # leave a chart with axes but no marks even when the DataFrame has values.
-    forecast_plot = pd.DataFrame({
-        "horizon": forecast_df["Horizon"].astype(str),
-        "predicted_pm25": pd.to_numeric(
-            forecast_df["Predicted PM2.5 (µg/m³)"], errors="coerce"
-        ),
-    }).dropna(subset=["predicted_pm25"])
-    if not forecast_plot.empty:
-        y_values = forecast_plot["predicted_pm25"].to_numpy(dtype=float)
-        low, high = float(np.min(y_values)), float(np.max(y_values))
-        padding = max((high - low) * 0.12, abs((high + low) / 2) * 0.04, 1.0)
-        forecast_chart = (
-            alt.Chart(forecast_plot)
-            .mark_line(point=alt.OverlayMarkDef(size=90), strokeWidth=3)
-            .encode(
-                x=alt.X(
-                    "horizon:N",
-                    sort=["+1 hour", "+3 hours", "+6 hours", "+12 hours", "+24 hours"],
-                    title="Forecast horizon",
-                    axis=alt.Axis(labelAngle=0),
-                ),
-                y=alt.Y(
-                    "predicted_pm25:Q",
-                    title="Predicted PM2.5 (µg/m³)",
-                    scale=alt.Scale(domain=[max(0.0, low - padding), high + padding], zero=False),
-                ),
-                tooltip=[
-                    alt.Tooltip("horizon:N", title="Horizon"),
-                    alt.Tooltip(
-                        "predicted_pm25:Q",
-                        title="Predicted PM2.5",
-                        format=".2f",
-                    ),
-                ],
-            )
-            .properties(height=300)
-            .interactive()
+    # Use Matplotlib and Streamlit's PNG renderer for dependable display.
+    # This avoids the blank-axis/no-mark rendering issue seen with Vega/Altair.
+    forecast_values = np.asarray(predictions, dtype=float)
+    valid = np.isfinite(forecast_values)
+    if valid.any():
+        fig, ax = plt.subplots(figsize=(10, 4.2), constrained_layout=True)
+        x_positions = np.arange(len(HORIZONS))[valid]
+        y_values = forecast_values[valid]
+        ax.plot(
+            x_positions,
+            y_values,
+            marker="o",
+            markersize=8,
+            linewidth=2.5,
         )
-        st.altair_chart(forecast_chart, use_container_width=True)
-        st.caption(f"Forecast chart contains {len(forecast_plot)} horizon points.")
+        ax.set_xticks(x_positions)
+        ax.set_xticklabels([f"+{h}h" for h, keep in zip(HORIZONS, valid) if keep])
+        ax.set_xlabel("Forecast horizon")
+        ax.set_ylabel("Predicted PM2.5 (µg/m³)")
+        ax.set_title("PM2.5 forecast across prediction horizons")
+        low = float(np.min(y_values))
+        high = float(np.max(y_values))
+        pad = max((high - low) * 0.15, abs(high) * 0.04, 1.0)
+        ax.set_ylim(max(0.0, low - pad), high + pad)
+        ax.grid(True, alpha=0.3)
+        for x, y in zip(x_positions, y_values):
+            ax.annotate(f"{y:.2f}", (x, y), xytext=(0, 9), textcoords="offset points", ha="center")
+        st.pyplot(fig, use_container_width=True)
+        plt.close(fig)
+        st.caption(f"Forecast chart contains {int(valid.sum())} plotted horizon points.")
     else:
         st.warning("Forecast values are unavailable for charting.")
 
@@ -827,39 +815,36 @@ def render_historical_tab(model_bundle: dict | None) -> None:
     st.markdown("#### PM2.5 overview")
     pm = pd.to_numeric(data["PM2.5"], errors="coerce").dropna()
     if not pm.empty:
-        # Prepare explicit x/y columns for reliable chart rendering. Convert
-        # the timezone-aware index to local, timezone-naive timestamps only for
-        # display; the underlying forecasting timestamps remain in IST.
-        daily_pm = pm.resample("D").mean().dropna()
-        daily_plot = pd.DataFrame({
-            "date": daily_pm.index.tz_localize(None),
-            "daily_pm25": daily_pm.to_numpy(dtype=float),
-        }).dropna(subset=["daily_pm25"])
-        if not daily_plot.empty:
-            historical_chart = (
-                alt.Chart(daily_plot)
-                .mark_line(color="#35B7D3", strokeWidth=2, point=False)
-                .encode(
-                    x=alt.X(
-                        "date:T",
-                        title="Date",
-                        axis=alt.Axis(format="%b %Y", labelAngle=0, tickCount=8),
-                    ),
-                    y=alt.Y(
-                        "daily_pm25:Q",
-                        title="Daily mean PM2.5 (µg/m³)",
-                        scale=alt.Scale(zero=False),
-                    ),
-                    tooltip=[
-                        alt.Tooltip("date:T", title="Date", format="%d %b %Y"),
-                        alt.Tooltip("daily_pm25:Q", title="Daily mean PM2.5", format=".2f"),
-                    ],
-                )
-                .properties(height=360)
-                .interactive()
+        # Daily aggregate preserves missing days as NaN, so a long data gap
+        # appears as a break rather than a misleading continuous line.
+        daily_pm = pd.to_numeric(data["PM2.5"], errors="coerce").resample("D").mean()
+        plot_values = daily_pm.to_numpy(dtype=float)
+        plot_dates = daily_pm.index.tz_localize(None).to_pydatetime()
+        finite_values = plot_values[np.isfinite(plot_values)]
+
+        if len(finite_values) > 0:
+            fig, ax = plt.subplots(figsize=(14, 5), constrained_layout=True)
+            ax.plot(
+                plot_dates,
+                plot_values,
+                linewidth=1.5,
+                marker=".",
+                markersize=2.5,
             )
-            st.altair_chart(historical_chart, use_container_width=True)
-            st.caption(f"Historical chart contains {len(daily_plot):,} daily PM2.5 observations.")
+            ax.set_title("Historical daily mean PM2.5 — Mumbai")
+            ax.set_xlabel("Date")
+            ax.set_ylabel("Daily mean PM2.5 (µg/m³)")
+            ax.set_ylim(bottom=0)
+            ax.xaxis.set_major_locator(mdates.MonthLocator(interval=3))
+            ax.xaxis.set_major_formatter(mdates.DateFormatter("%b %Y"))
+            fig.autofmt_xdate(rotation=0, ha="center")
+            ax.grid(True, alpha=0.3)
+            st.pyplot(fig, use_container_width=True)
+            plt.close(fig)
+            st.caption(
+                f"Historical chart contains {len(finite_values):,} daily observations. "
+                f"PM2.5 range: {finite_values.min():.2f}–{finite_values.max():.2f} µg/m³."
+            )
         else:
             st.warning("PM2.5 observations were found, but no daily values could be plotted.")
         d1, d2, d3 = st.columns(3)
