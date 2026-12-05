@@ -8,6 +8,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import altair as alt
 import joblib
 import numpy as np
 import pandas as pd
@@ -445,8 +446,48 @@ def render_forecast(
     c2.metric("+6 hours", f"{predictions[2]:.2f} µg/m³")
     c3.metric("+24 hours", f"{predictions[4]:.2f} µg/m³")
     st.dataframe(forecast_df, hide_index=True, use_container_width=True)
-    chart = forecast_df.set_index("Horizon")[["Predicted PM2.5 (µg/m³)"]]
-    st.line_chart(chart)
+    # Build an explicit Altair chart instead of relying on Streamlit's
+    # automatic Series/DataFrame chart inference. Markers keep a constant
+    # persistence forecast visible as five distinct horizon points.
+    forecast_plot = forecast_df[["Horizon", "Predicted PM2.5 (µg/m³)"]].copy()
+    forecast_plot["Predicted PM2.5 (µg/m³)"] = pd.to_numeric(
+        forecast_plot["Predicted PM2.5 (µg/m³)"], errors="coerce"
+    )
+    forecast_plot = forecast_plot.dropna()
+    if not forecast_plot.empty:
+        y_values = forecast_plot["Predicted PM2.5 (µg/m³)"].to_numpy(dtype=float)
+        low, high = float(np.min(y_values)), float(np.max(y_values))
+        padding = max((high - low) * 0.12, abs((high + low) / 2) * 0.04, 1.0)
+        forecast_chart = (
+            alt.Chart(forecast_plot)
+            .mark_line(point=alt.OverlayMarkDef(size=90), strokeWidth=3)
+            .encode(
+                x=alt.X(
+                    "Horizon:N",
+                    sort=["+1 hour", "+3 hours", "+6 hours", "+12 hours", "+24 hours"],
+                    title="Forecast horizon",
+                    axis=alt.Axis(labelAngle=0),
+                ),
+                y=alt.Y(
+                    "Predicted PM2.5 (µg/m³):Q",
+                    title="Predicted PM2.5 (µg/m³)",
+                    scale=alt.Scale(domain=[max(0.0, low - padding), high + padding], zero=False),
+                ),
+                tooltip=[
+                    alt.Tooltip("Horizon:N", title="Horizon"),
+                    alt.Tooltip(
+                        "Predicted PM2.5 (µg/m³):Q",
+                        title="Predicted PM2.5",
+                        format=".2f",
+                    ),
+                ],
+            )
+            .properties(height=300)
+            .interactive()
+        )
+        st.altair_chart(forecast_chart, use_container_width=True)
+    else:
+        st.warning("Forecast values are unavailable for charting.")
 
     if model_bundle is None:
         st.info(
@@ -779,9 +820,42 @@ def render_historical_tab(model_bundle: dict | None) -> None:
     p3.metric("End date", last_valid.strftime("%d %b %Y"))
 
     st.markdown("#### PM2.5 overview")
-    pm = data["PM2.5"].dropna()
+    pm = pd.to_numeric(data["PM2.5"], errors="coerce").dropna()
     if not pm.empty:
-        st.line_chart(pm.resample("D").mean().rename("Daily mean PM2.5"))
+        # Prepare explicit x/y columns for reliable chart rendering. Convert
+        # the timezone-aware index to local, timezone-naive timestamps only for
+        # display; the underlying forecasting timestamps remain in IST.
+        daily_pm = pm.resample("D").mean().dropna()
+        daily_plot = pd.DataFrame({
+            "Date": daily_pm.index.tz_localize(None),
+            "Daily mean PM2.5": daily_pm.to_numpy(dtype=float),
+        }).dropna()
+        if not daily_plot.empty:
+            historical_chart = (
+                alt.Chart(daily_plot)
+                .mark_line(color="#35B7D3", strokeWidth=2)
+                .encode(
+                    x=alt.X(
+                        "Date:T",
+                        title="Date",
+                        axis=alt.Axis(format="%b %Y", labelAngle=0, tickCount=8),
+                    ),
+                    y=alt.Y(
+                        "Daily mean PM2.5:Q",
+                        title="Daily mean PM2.5 (µg/m³)",
+                        scale=alt.Scale(zero=False),
+                    ),
+                    tooltip=[
+                        alt.Tooltip("Date:T", title="Date", format="%d %b %Y"),
+                        alt.Tooltip("Daily mean PM2.5:Q", title="Daily mean PM2.5", format=".2f"),
+                    ],
+                )
+                .properties(height=360)
+                .interactive()
+            )
+            st.altair_chart(historical_chart, use_container_width=True)
+        else:
+            st.warning("PM2.5 observations were found, but no daily values could be plotted.")
         d1, d2, d3 = st.columns(3)
         d1.metric("Mean PM2.5", f"{pm.mean():.2f} µg/m³")
         d2.metric("Median PM2.5", f"{pm.median():.2f} µg/m³")
