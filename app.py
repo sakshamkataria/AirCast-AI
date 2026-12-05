@@ -1,0 +1,904 @@
+from __future__ import annotations
+
+import io
+import json
+import re
+import zipfile
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import joblib
+import numpy as np
+import pandas as pd
+import requests
+import streamlit as st
+import torch
+import torch.nn as nn
+
+# -----------------------------------------------------------------------------
+# AirCast AI - Streamlit application
+# -----------------------------------------------------------------------------
+
+APP_DIR = Path(__file__).resolve().parent
+MODEL_DIR = APP_DIR / "models"
+TIMEZONE = "Asia/Kolkata"
+OPENAQ_BASE_URL = "https://api.openaq.org/v3"
+OPENAQ_LOCATION_ID = 6956  # Powai, Mumbai - location used during the sensor audit
+
+FEATURES = ["PM2.5", "PM10", "NO2", "CO", "Ozone", "RH", "AT"]
+HORIZONS = [1, 3, 6, 12, 24]
+SEQUENCE_LENGTH = 24
+FRESHNESS_LIMIT_HOURS = 6
+
+# Sensor IDs were copied from the Powai sensor catalogue returned by the user.
+# If OpenAQ changes a sensor ID, the app reports the affected feature as unavailable.
+OPENAQ_SENSOR_IDS = {
+    "PM2.5": 12235896,
+    "PM10": 12235895,
+    "NO2": 12235893,
+    "CO": 12235891,
+    "Ozone": 12235894,
+    "RH": 12235897,
+    "AT": 12235899,
+}
+
+st.set_page_config(
+    page_title="AirCast AI | Mumbai Air Quality Forecast",
+    page_icon="🌫️",
+    layout="wide",
+)
+
+
+# -----------------------------------------------------------------------------
+# Model definitions. The final training notebook must export this architecture.
+# -----------------------------------------------------------------------------
+
+class MultiHorizonGRU(nn.Module):
+    """GRU: 24 hourly rows x 7 features -> 5 PM2.5 forecast horizons."""
+
+    def __init__(
+        self,
+        input_size: int = 7,
+        hidden_size: int = 64,
+        num_layers: int = 1,
+        dropout: float = 0.2,
+        output_size: int = 5,
+    ) -> None:
+        super().__init__()
+        self.gru = nn.GRU(
+            input_size=input_size,
+            hidden_size=hidden_size,
+            num_layers=num_layers,
+            batch_first=True,
+        )
+        self.fc = nn.Sequential(
+            nn.Linear(hidden_size, 32),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(32, output_size),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        sequence_output, _ = self.gru(x)
+        last_output = sequence_output[:, -1, :]
+        return self.fc(last_output)
+
+
+class MultiHorizonMLP(nn.Module):
+    """MLP: flattened 24 x 7 input -> 5 PM2.5 forecast horizons."""
+
+    def __init__(
+        self,
+        input_size: int = 7,
+        sequence_length: int = 24,
+        hidden1: int = 64,
+        hidden2: int = 32,
+        dropout: float = 0.1,
+        output_size: int = 5,
+    ) -> None:
+        super().__init__()
+        self.network = nn.Sequential(
+            nn.Linear(input_size * sequence_length, hidden1),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden1, hidden2),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden2, output_size),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.network(x.reshape(x.shape[0], -1))
+
+
+# -----------------------------------------------------------------------------
+# General utility functions
+# -----------------------------------------------------------------------------
+
+def normalise_name(value: Any) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(value).lower())
+
+
+FEATURE_ALIASES = {
+    "PM2.5": {"pm25", "pm2 5", "pm2.5", "pm25ugm3"},
+    "PM10": {"pm10"},
+    "NO2": {"no2", "nitrogendioxide"},
+    "CO": {"co", "carbonmonoxide"},
+    "Ozone": {"ozone", "o3"},
+    "RH": {"rh", "relativehumidity", "humidity"},
+    "AT": {"at", "temperature", "temp", "airtemperature"},
+}
+
+NORMALISED_ALIASES = {
+    normalise_name(alias): feature
+    for feature, aliases in FEATURE_ALIASES.items()
+    for alias in aliases
+}
+
+
+def to_ist_index(values: pd.Series) -> pd.DatetimeIndex:
+    parsed = pd.to_datetime(values, errors="coerce")
+    if isinstance(parsed.dtype, pd.DatetimeTZDtype):
+        parsed = parsed.dt.tz_convert(TIMEZONE)
+    else:
+        parsed = parsed.dt.tz_localize(
+            TIMEZONE, ambiguous="NaT", nonexistent="shift_forward"
+        )
+    return pd.DatetimeIndex(parsed)
+
+
+def find_timestamp_column(frame: pd.DataFrame) -> str | None:
+    known = {
+        "collectedat", "timestamp", "datetime", "datetimeutc",
+        "datetimeist", "date_time", "date", "time", "observationtime",
+    }
+    for column in frame.columns:
+        if normalise_name(column) in known:
+            return column
+
+    # CSVs exported with the DatetimeIndex often contain an Unnamed: 0 column.
+    for column in frame.columns:
+        if str(column).lower().startswith("unnamed"):
+            parsed = pd.to_datetime(frame[column], errors="coerce")
+            if parsed.notna().mean() >= 0.8:
+                return column
+
+    # Last resort: test the first column only (avoids mistaking pollutant values
+    # for dates in a wide numeric dataset).
+    if len(frame.columns):
+        first = frame.columns[0]
+        parsed = pd.to_datetime(frame[first], errors="coerce")
+        if parsed.notna().mean() >= 0.8:
+            return first
+    return None
+
+
+def load_xkdr_csv(file_bytes: bytes) -> tuple[pd.DataFrame, str]:
+    """Read XKDR wide CSV; also supports a basic timestamp/parameter/value file."""
+    raw = pd.read_csv(io.BytesIO(file_bytes))
+    if raw.empty:
+        raise ValueError("The uploaded CSV is empty.")
+
+    timestamp_col = find_timestamp_column(raw)
+    if timestamp_col is None:
+        raise ValueError(
+            "I could not identify a timestamp column. Expected a column such as "
+            "collected_at, timestamp or datetime."
+        )
+
+    index = to_ist_index(raw[timestamp_col])
+    raw = raw.drop(columns=[timestamp_col]).copy()
+    raw.index = index
+    raw = raw.loc[raw.index.notna()].copy()
+
+    if raw.empty:
+        raise ValueError("No valid timestamps were found in the uploaded CSV.")
+
+    # Support long format if the upload has parameter/pollutant and value columns.
+    normalised_cols = {normalise_name(c): c for c in raw.columns}
+    parameter_col = next(
+        (normalised_cols[k] for k in ["parameter", "pollutant", "feature"] if k in normalised_cols),
+        None,
+    )
+    value_col = next(
+        (normalised_cols[k] for k in ["value", "measurement", "concentration"] if k in normalised_cols),
+        None,
+    )
+
+    if parameter_col is not None and value_col is not None:
+        long = raw[[parameter_col, value_col]].copy()
+        long["feature"] = long[parameter_col].map(
+            lambda x: NORMALISED_ALIASES.get(normalise_name(x))
+        )
+        long["value"] = pd.to_numeric(long[value_col], errors="coerce")
+        long = long.dropna(subset=["feature", "value"])
+        if long.empty:
+            raise ValueError("The long-format CSV has no recognised model features.")
+        wide = long.pivot_table(
+            index=long.index,
+            columns="feature",
+            values="value",
+            aggfunc="mean",
+        )
+    else:
+        rename = {}
+        for column in raw.columns:
+            feature = NORMALISED_ALIASES.get(normalise_name(column))
+            if feature:
+                rename[column] = feature
+        wide = raw.rename(columns=rename)
+        wide = wide.loc[:, ~wide.columns.duplicated()]
+        keep = [feature for feature in FEATURES if feature in wide.columns]
+        wide = wide[keep].copy()
+
+    for feature in FEATURES:
+        if feature not in wide.columns:
+            wide[feature] = np.nan
+        wide[feature] = pd.to_numeric(wide[feature], errors="coerce")
+
+    wide = wide[FEATURES].sort_index()
+    # Collapse duplicate timestamps and align to hourly time steps.
+    wide = wide.groupby(level=0).mean(numeric_only=True)
+    wide = wide.resample("h").mean()
+
+    if wide["PM2.5"].notna().sum() == 0:
+        raise ValueError(
+            "The uploaded CSV does not contain a recognisable PM2.5 column. "
+            "Please upload the XKDR wide-format dataset."
+        )
+
+    return wide, f"Loaded {len(wide):,} hourly rows from the uploaded XKDR CSV."
+
+
+def get_training_medians(model_bundle: dict | None) -> dict[str, float]:
+    if model_bundle and model_bundle.get("feature_scaler") is not None:
+        scaler = model_bundle["feature_scaler"]
+        if hasattr(scaler, "center_") and len(scaler.center_) == len(FEATURES):
+            return dict(zip(FEATURES, map(float, scaler.center_)))
+    return {feature: np.nan for feature in FEATURES}
+
+
+def build_window(
+    data: pd.DataFrame,
+    origin: pd.Timestamp,
+    fallback_medians: dict[str, float] | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Build exactly 24 hourly rows and transparently record filled values."""
+    origin = pd.Timestamp(origin)
+    if origin.tzinfo is None:
+        origin = origin.tz_localize(TIMEZONE)
+    else:
+        origin = origin.tz_convert(TIMEZONE)
+    origin = origin.floor("h")
+
+    expected_index = pd.date_range(
+        end=origin, periods=SEQUENCE_LENGTH, freq="h", tz=TIMEZONE
+    )
+    source = data.reindex(expected_index).copy()
+    before_missing = source.isna()
+    output = source.copy()
+    medians = fallback_medians or {}
+    audit = []
+
+    for feature in FEATURES:
+        original = source[feature]
+        # Forward fill uses the most recent known reading; backfill only handles
+        # the leading part of a selected historical window.
+        filled = original.ffill().bfill()
+        fallback_used = False
+
+        if filled.isna().any():
+            fallback = medians.get(feature, np.nan)
+            if not np.isfinite(fallback):
+                fallback = pd.to_numeric(data[feature], errors="coerce").median()
+            if not np.isfinite(fallback):
+                fallback = 0.0
+            filled = filled.fillna(float(fallback))
+            fallback_used = True
+
+        output[feature] = filled.astype(float)
+        audit.append({
+            "Feature": feature,
+            "Missing in 24h window": int(before_missing[feature].sum()),
+            "Filled values": int(before_missing[feature].sum()),
+            "Median/constant fallback used": fallback_used,
+        })
+
+    return output[FEATURES], pd.DataFrame(audit)
+
+
+# -----------------------------------------------------------------------------
+# Model loading and inference
+# -----------------------------------------------------------------------------
+
+@st.cache_resource(show_spinner=False)
+def load_model_from_folder(model_folder: str) -> tuple[dict | None, str]:
+    folder = Path(model_folder)
+    required = [
+        folder / "model_state_dict.pth",
+        folder / "feature_scaler.pkl",
+        folder / "target_scaler.pkl",
+        folder / "metadata.json",
+    ]
+    missing = [path.name for path in required if not path.exists()]
+    if missing:
+        return None, "No trained neural model bundle found. The app will use the persistence baseline."
+
+    try:
+        metadata = json.loads((folder / "metadata.json").read_text(encoding="utf-8"))
+        if metadata.get("features", FEATURES) != FEATURES:
+            raise ValueError("Model feature order does not match the app's seven features.")
+        if metadata.get("horizons", HORIZONS) != HORIZONS:
+            raise ValueError("Model horizons must be [1, 3, 6, 12, 24].")
+        if int(metadata.get("sequence_length", SEQUENCE_LENGTH)) != SEQUENCE_LENGTH:
+            raise ValueError("Model sequence length must be 24 hours.")
+
+        feature_scaler = joblib.load(folder / "feature_scaler.pkl")
+        target_scaler = joblib.load(folder / "target_scaler.pkl")
+
+        model_type = str(metadata.get("model_type", "gru")).lower()
+        if model_type == "gru":
+            model = MultiHorizonGRU(
+                input_size=len(FEATURES),
+                hidden_size=int(metadata.get("hidden_size", 64)),
+                num_layers=int(metadata.get("num_layers", 1)),
+                dropout=float(metadata.get("dropout", 0.2)),
+                output_size=len(HORIZONS),
+            )
+        elif model_type == "mlp":
+            model = MultiHorizonMLP(
+                input_size=len(FEATURES),
+                sequence_length=SEQUENCE_LENGTH,
+                hidden1=int(metadata.get("hidden1", 64)),
+                hidden2=int(metadata.get("hidden2", 32)),
+                dropout=float(metadata.get("dropout", 0.1)),
+                output_size=len(HORIZONS),
+            )
+        else:
+            raise ValueError("metadata.json model_type must be 'gru' or 'mlp'.")
+
+        try:
+            state = torch.load(
+                folder / "model_state_dict.pth", map_location="cpu", weights_only=True
+            )
+        except TypeError:
+            state = torch.load(folder / "model_state_dict.pth", map_location="cpu")
+        if isinstance(state, dict) and "model_state_dict" in state:
+            state = state["model_state_dict"]
+
+        model.load_state_dict(state)
+        model.eval()
+
+        if getattr(feature_scaler, "n_features_in_", len(FEATURES)) != len(FEATURES):
+            raise ValueError("Feature scaler was not fitted on exactly seven features.")
+        if getattr(target_scaler, "n_features_in_", 1) != 1:
+            raise ValueError("Target scaler must be fitted on one PM2.5 target column.")
+
+        bundle = {
+            "model": model,
+            "model_type": model_type,
+            "feature_scaler": feature_scaler,
+            "target_scaler": target_scaler,
+            "metadata": metadata,
+        }
+        return bundle, f"Neural model loaded successfully ({model_type.upper()})."
+
+    except Exception as exc:
+        return None, f"Model files were found but could not be loaded: {exc}. Using persistence baseline."
+
+
+def predict_five_horizons(
+    window: pd.DataFrame,
+    model_bundle: dict | None,
+    fallback_pm25: float,
+) -> tuple[np.ndarray, str]:
+    """Return forecasts in µg/m³ and identify which model produced them."""
+    if model_bundle is None:
+        return np.repeat(float(fallback_pm25), len(HORIZONS)), "Persistence baseline"
+
+    try:
+        values = window[FEATURES].to_numpy(dtype=float)
+        feature_scaler = model_bundle["feature_scaler"]
+        target_scaler = model_bundle["target_scaler"]
+        model = model_bundle["model"]
+
+        scaled = feature_scaler.transform(values)
+        tensor = torch.tensor(scaled, dtype=torch.float32).unsqueeze(0)
+
+        with torch.no_grad():
+            prediction_scaled = model(tensor).cpu().numpy().reshape(-1, 1)
+
+        prediction = target_scaler.inverse_transform(prediction_scaled).reshape(-1)
+        prediction = np.maximum(prediction, 0.0)
+        return prediction, f"Trained {model_bundle['model_type'].upper()} model"
+
+    except Exception as exc:
+        st.warning(
+            f"Neural inference could not be completed ({exc}). "
+            "The app is showing the persistence baseline instead."
+        )
+        return np.repeat(float(fallback_pm25), len(HORIZONS)), "Persistence baseline fallback"
+
+
+def render_forecast(
+    origin: pd.Timestamp,
+    window: pd.DataFrame,
+    model_bundle: dict | None,
+    fallback_pm25: float,
+    source_label: str,
+) -> None:
+    predictions, model_label = predict_five_horizons(
+        window, model_bundle, fallback_pm25
+    )
+    forecast_times = [origin + pd.Timedelta(hours=h) for h in HORIZONS]
+    forecast_df = pd.DataFrame({
+        "Horizon": [f"+{h} hour" if h == 1 else f"+{h} hours" for h in HORIZONS],
+        "Forecast time (IST)": [t.strftime("%d %b %Y, %H:%M") for t in forecast_times],
+        "Predicted PM2.5 (µg/m³)": np.round(predictions, 2),
+    })
+
+    st.subheader("PM2.5 forecast")
+    st.caption(f"Data source: {source_label}  |  Forecast method: {model_label}")
+    c1, c2, c3 = st.columns(3)
+    c1.metric("+1 hour", f"{predictions[0]:.2f} µg/m³")
+    c2.metric("+6 hours", f"{predictions[2]:.2f} µg/m³")
+    c3.metric("+24 hours", f"{predictions[4]:.2f} µg/m³")
+    st.dataframe(forecast_df, hide_index=True, use_container_width=True)
+    chart = forecast_df.set_index("Horizon")[["Predicted PM2.5 (µg/m³)"]]
+    st.line_chart(chart)
+
+    if model_bundle is None:
+        st.info(
+            "This is a persistence baseline: it carries the latest PM2.5 value "
+            "forward to each horizon. It is a transparent fallback, not a trained "
+            "neural-network prediction. The trained model can be connected when "
+            "the final model files are ready."
+        )
+
+
+# -----------------------------------------------------------------------------
+# OpenAQ live source
+# -----------------------------------------------------------------------------
+
+def parse_openaq_period(record: dict) -> pd.Timestamp | pd.NaT:
+    period = record.get("period") or {}
+    end_obj = period.get("datetimeTo") or {}
+    start_obj = period.get("datetimeFrom") or {}
+    value = end_obj.get("local") or end_obj.get("utc")
+    if not value:
+        value = start_obj.get("local") or start_obj.get("utc")
+    if not value:
+        return pd.NaT
+    timestamp = pd.Timestamp(value)
+    if timestamp.tzinfo is None:
+        timestamp = timestamp.tz_localize(TIMEZONE)
+    else:
+        timestamp = timestamp.tz_convert(TIMEZONE)
+    return timestamp.floor("h")
+
+
+def openaq_get(url: str, headers: dict, params: dict | None = None) -> dict:
+    response = requests.get(url, headers=headers, params=params, timeout=30)
+    if response.status_code == 401 or response.status_code == 403:
+        raise RuntimeError("OpenAQ rejected the API key. Check your key in Streamlit Secrets.")
+    if response.status_code == 429:
+        raise RuntimeError("OpenAQ rate limit reached. Wait briefly and refresh the app.")
+    response.raise_for_status()
+    return response.json()
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def fetch_openaq_window(api_key: str, fallback_medians_tuple: tuple) -> tuple[pd.DataFrame, pd.DataFrame, pd.Timestamp]:
+    """Fetch Powai hourly readings and fill the 24-hour model window transparently."""
+    headers = {"X-API-Key": api_key}
+    now = pd.Timestamp.now(tz=TIMEZONE)
+    end_time = now.floor("h")
+    input_index = pd.date_range(
+        end=end_time, periods=SEQUENCE_LENGTH, freq="h", tz=TIMEZONE
+    )
+    query_start = input_index[0] - pd.Timedelta(hours=24)
+    fallback_medians = dict(zip(FEATURES, fallback_medians_tuple))
+
+    catalogue_data = openaq_get(
+        f"{OPENAQ_BASE_URL}/locations/{OPENAQ_LOCATION_ID}/sensors",
+        headers,
+    )
+    sensors = catalogue_data.get("results", [])
+    sensor_by_id = {
+        int(sensor["id"]): sensor
+        for sensor in sensors
+        if sensor.get("id") is not None
+    }
+
+    window = pd.DataFrame(index=input_index, columns=FEATURES, dtype=float)
+    audit_rows = []
+
+    for feature in FEATURES:
+        sensor_id = OPENAQ_SENSOR_IDS[feature]
+        sensor = sensor_by_id.get(sensor_id)
+        units = None
+        latest_value = np.nan
+        latest_timestamp = pd.NaT
+        points: list[tuple[pd.Timestamp, float]] = []
+
+        if sensor:
+            units = (sensor.get("parameter") or {}).get("units")
+            latest = sensor.get("latest") or {}
+            latest_value = pd.to_numeric(latest.get("value"), errors="coerce")
+            latest_dt_obj = latest.get("datetime") or {}
+            latest_dt_text = latest_dt_obj.get("local") or latest_dt_obj.get("utc")
+            if latest_dt_text:
+                latest_timestamp = pd.Timestamp(latest_dt_text)
+                if latest_timestamp.tzinfo is None:
+                    latest_timestamp = latest_timestamp.tz_localize(TIMEZONE)
+                else:
+                    latest_timestamp = latest_timestamp.tz_convert(TIMEZONE)
+                latest_timestamp = latest_timestamp.floor("h")
+
+        # Pull hourly data for this sensor. The endpoint returns hourly mean values.
+        try:
+            hourly_data = openaq_get(
+                f"{OPENAQ_BASE_URL}/sensors/{sensor_id}/hours",
+                headers,
+                params={
+                    "datetime_from": query_start.isoformat(),
+                    "datetime_to": end_time.isoformat(),
+                    "limit": 100,
+                    "page": 1,
+                },
+            )
+            for record in hourly_data.get("results", []):
+                timestamp = parse_openaq_period(record)
+                value = pd.to_numeric(record.get("value"), errors="coerce")
+                if pd.notna(timestamp) and pd.notna(value):
+                    points.append((timestamp, float(value)))
+        except requests.RequestException:
+            # Keep the catalogue's latest reading as a fallback if hourly history fails.
+            pass
+
+        if pd.notna(latest_timestamp) and pd.notna(latest_value):
+            points.append((latest_timestamp, float(latest_value)))
+
+        if points:
+            points_df = pd.DataFrame(points, columns=["timestamp", "value"])
+            series = (
+                points_df.drop_duplicates("timestamp", keep="last")
+                .set_index("timestamp")["value"]
+                .sort_index()
+            )
+            # Count actual values located in the exact 24-hour input window.
+            actual_window = series.reindex(input_index)
+            observed_hours = int(actual_window.notna().sum())
+            last_timestamp = series.index.max()
+            last_value = float(series.loc[last_timestamp])
+
+            if observed_hours == 0:
+                # The most recent sensor reading is older than the 24-hour
+                # window. The project requirement is to still generate a
+                # best-effort forecast, so carry that stale value across the
+                # window and make its age/status visible in the audit table.
+                series_window = pd.Series(last_value, index=input_index, dtype=float)
+            else:
+                series_window = actual_window.ffill().bfill()
+
+            if series_window.isna().any():
+                fallback_value = fallback_medians.get(feature, np.nan)
+                if np.isfinite(fallback_value):
+                    series_window = series_window.fillna(float(fallback_value))
+        else:
+            observed_hours = 0
+            last_timestamp = pd.NaT
+            last_value = np.nan
+            series_window = pd.Series(np.nan, index=input_index, dtype=float)
+
+        if series_window.isna().any():
+            # If no sensor value exists at all, use the model's training median
+            # when available. Without a trained bundle, leave it missing and use
+            # the PM2.5 persistence baseline for the forecast.
+            fallback_value = fallback_medians.get(feature, np.nan)
+            if np.isfinite(fallback_value):
+                series_window = series_window.fillna(float(fallback_value))
+
+        window[feature] = series_window.values
+
+        if pd.notna(last_timestamp):
+            age_hours = max(
+                0.0,
+                (now - last_timestamp.to_pydatetime()).total_seconds() / 3600,
+            )
+        else:
+            age_hours = np.nan
+
+        if not np.isfinite(last_value):
+            status = "Unavailable"
+        elif not np.isfinite(age_hours) or age_hours > FRESHNESS_LIMIT_HOURS:
+            status = "Stale"
+        elif observed_hours < 18:
+            status = "Partial"
+        else:
+            status = "Fresh"
+
+        audit_rows.append({
+            "Feature": feature,
+            "Latest value": round(last_value, 4) if np.isfinite(last_value) else None,
+            "OpenAQ unit": units or "Unknown",
+            "Last reading (IST)": (
+                last_timestamp.strftime("%d %b %Y, %H:%M")
+                if pd.notna(last_timestamp) else "Not available"
+            ),
+            "Age (hours)": round(age_hours, 1) if np.isfinite(age_hours) else None,
+            "Observed hours in input window": observed_hours,
+            "Status": status,
+        })
+
+    audit = pd.DataFrame(audit_rows)
+    return window, audit, now
+
+
+def render_openaq_tab(model_bundle: dict | None) -> None:
+    st.subheader("Live air-quality data — Powai, Mumbai")
+    st.caption("Source: OpenAQ API · CPCB/MPCB monitoring data as published by OpenAQ")
+
+    st.info(
+        "This live panel uses the Powai sensor IDs checked during setup. Sensor "
+        "readings can be delayed or incomplete. The app will still show a "
+        "best-effort forecast, and it will disclose stale or substituted inputs."
+    )
+
+    api_key = None
+    try:
+        api_key = st.secrets.get("OPENAQ_API_KEY")
+    except Exception:
+        api_key = None
+
+    if not api_key:
+        api_key = st.text_input(
+            "OpenAQ API key",
+            type="password",
+            help="For deployment, save this as OPENAQ_API_KEY in Streamlit Secrets.",
+        )
+
+    if not api_key:
+        st.warning("Enter your OpenAQ API key to load the live readings.")
+        return
+
+    fallback_medians = get_training_medians(model_bundle)
+    medians_tuple = tuple(
+        float(fallback_medians[f]) if np.isfinite(fallback_medians[f]) else float("nan")
+        for f in FEATURES
+    )
+
+    refresh = st.button("Refresh OpenAQ readings", type="primary")
+    if refresh:
+        fetch_openaq_window.clear()
+
+    try:
+        with st.spinner("Fetching the latest available OpenAQ sensor readings..."):
+            live_window, audit, now = fetch_openaq_window(api_key, medians_tuple)
+    except Exception as exc:
+        st.error(f"Could not retrieve OpenAQ data: {exc}")
+        return
+
+    stale_count = int((audit["Status"] == "Stale").sum())
+    unavailable_count = int((audit["Status"] == "Unavailable").sum())
+    partial_count = int((audit["Status"] == "Partial").sum())
+    pm25_status = audit.loc[audit["Feature"] == "PM2.5", "Status"].iloc[0]
+
+    if stale_count >= 3 or pm25_status != "Fresh" or unavailable_count > 0 or partial_count >= 3:
+        st.warning(
+            f"Data-quality warning: {stale_count} of 7 feeds are stale, "
+            f"{partial_count} are partial and {unavailable_count} are unavailable. "
+            "The app will still produce a best-effort forecast, but reliability "
+            "may be reduced."
+        )
+    else:
+        st.success("Most required sensor feeds are recent. Check the table for per-feature details.")
+
+    st.dataframe(audit, hide_index=True, use_container_width=True)
+
+    # Input window. The raw sensor units are shown in the audit table. Since the
+    # original XKDR-to-OpenAQ unit mapping has not been fully validated, the app
+    # keeps that limitation visible below the forecast.
+    st.subheader("24-hour model input window")
+    st.dataframe(live_window, use_container_width=True)
+
+    last_pm25 = audit.loc[audit["Feature"] == "PM2.5", "Latest value"].iloc[0]
+    if last_pm25 is None or pd.isna(last_pm25):
+        target_scaler = model_bundle.get("target_scaler") if model_bundle else None
+        if target_scaler is not None and hasattr(target_scaler, "center_"):
+            last_pm25 = float(target_scaler.center_[0])
+        else:
+            st.error("No PM2.5 reading or fallback target value is available; a forecast cannot be calculated.")
+            return
+
+    # A live sensor can have no recent hourly points but still have a known old
+    # value. Repeat that value across the input window and make the warning visible.
+    usable_window = live_window.copy()
+    for feature in FEATURES:
+        if usable_window[feature].isna().any():
+            if model_bundle is not None:
+                usable_window[feature] = usable_window[feature].fillna(
+                    float(model_bundle["feature_scaler"].center_[FEATURES.index(feature)])
+                )
+            else:
+                usable_window[feature] = usable_window[feature].fillna(0.0)
+
+    render_forecast(
+        origin=now.floor("h"),
+        window=usable_window,
+        model_bundle=model_bundle,
+        fallback_pm25=float(last_pm25),
+        source_label="OpenAQ Powai",
+    )
+
+    st.warning(
+        "Interpretation limitation: Powai OpenAQ data and the XKDR training "
+        "station are different sources/stations. Some gas sensors also report "
+        "different units. Until station, unit and distribution compatibility "
+        "are validated, any neural-model result here is experimental. "
+        "The persistence fallback is a simple reference forecast, not an air-quality advisory."
+    )
+
+
+# -----------------------------------------------------------------------------
+# Historical XKDR CSV tab
+# -----------------------------------------------------------------------------
+
+def render_historical_tab(model_bundle: dict | None) -> None:
+    st.subheader("Historical forecasting using XKDR data")
+    st.write(
+        "Upload the prepared XKDR wide-format CSV. AirCast AI will identify the "
+        "seven model features, align the observations hourly and let you select "
+        "a historical forecast origin."
+    )
+
+    uploaded = st.file_uploader(
+        "Upload AirCastAI_wide_data.csv",
+        type=["csv"],
+        key="xkdr_csv_uploader",
+        help="Use the XKDR wide-format CSV with a timestamp column and pollutant/weather columns.",
+    )
+
+    if uploaded is None:
+        st.info("Upload your XKDR historical CSV to explore the data and generate a forecast.")
+        return
+
+    try:
+        data, load_message = load_xkdr_csv(uploaded.getvalue())
+    except Exception as exc:
+        st.error(f"Could not read this CSV: {exc}")
+        return
+
+    st.success(load_message)
+    first_valid = data.index.min()
+    last_valid = data.index.max()
+    p1, p2, p3 = st.columns(3)
+    p1.metric("Hourly rows", f"{len(data):,}")
+    p2.metric("Start date", first_valid.strftime("%d %b %Y"))
+    p3.metric("End date", last_valid.strftime("%d %b %Y"))
+
+    st.markdown("#### PM2.5 overview")
+    pm = data["PM2.5"].dropna()
+    if not pm.empty:
+        st.line_chart(pm.resample("D").mean().rename("Daily mean PM2.5"))
+        d1, d2, d3 = st.columns(3)
+        d1.metric("Mean PM2.5", f"{pm.mean():.2f} µg/m³")
+        d2.metric("Median PM2.5", f"{pm.median():.2f} µg/m³")
+        d3.metric("Missing PM2.5", f"{data['PM2.5'].isna().mean() * 100:.1f}%")
+
+    st.markdown("#### Select a historical forecast origin")
+    available_dates = sorted(set(data.index.date))
+    selected_date = st.date_input(
+        "Date",
+        value=available_dates[-1],
+        min_value=available_dates[0],
+        max_value=available_dates[-1],
+        key="historical_forecast_date",
+    )
+
+    day_rows = data.loc[[timestamp.date() == selected_date for timestamp in data.index]]
+    if day_rows.empty:
+        st.warning("There are no rows for this date. Select another date.")
+        return
+
+    time_options = [timestamp.strftime("%H:%M") for timestamp in day_rows.index]
+    selected_time = st.selectbox("Forecast origin time (IST)", time_options, index=len(time_options) - 1)
+    origin = pd.Timestamp(f"{selected_date.isoformat()} {selected_time}", tz=TIMEZONE)
+
+    medians = get_training_medians(model_bundle)
+    window, window_audit = build_window(data, origin, medians)
+
+    st.markdown("#### 24-hour input window")
+    st.dataframe(window, use_container_width=True)
+    missing_total = int(window_audit["Missing in 24h window"].sum())
+    if missing_total:
+        st.warning(
+            f"The selected 24-hour window contained {missing_total} missing feature values. "
+            "The app filled gaps using nearby observations and, where necessary, "
+            "a median fallback. See the audit below."
+        )
+    st.dataframe(window_audit, hide_index=True, use_container_width=True)
+
+    fallback_pm25 = float(window["PM2.5"].iloc[-1])
+    render_forecast(
+        origin=origin,
+        window=window,
+        model_bundle=model_bundle,
+        fallback_pm25=fallback_pm25,
+        source_label="XKDR historical CSV",
+    )
+
+
+# -----------------------------------------------------------------------------
+# Main page
+# -----------------------------------------------------------------------------
+
+def main() -> None:
+    st.title("🌫️ AirCast AI")
+    st.caption("Hourly PM2.5 forecasting dashboard | Mumbai")
+
+    model_bundle, model_status = load_model_from_folder(str(MODEL_DIR))
+    with st.sidebar:
+        st.header("AirCast AI")
+        st.caption("Data source and model status")
+        if model_bundle:
+            st.success(model_status)
+        else:
+            st.info(model_status)
+        st.markdown("---")
+        st.markdown("**Forecast horizons**")
+        st.write("+1, +3, +6, +12 and +24 hours")
+        st.markdown("---")
+        st.caption("OpenAQ key is read from Streamlit Secrets. It is never stored in this code.")
+
+    st.markdown(
+        "Choose a data source below. Historical forecasts use your XKDR CSV. "
+        "The live panel retrieves the latest available OpenAQ readings from Powai."
+    )
+
+    historical_tab, live_tab, about_tab = st.tabs(
+        ["📁 Historical CSV", "📡 OpenAQ live data", "ℹ️ About the project"]
+    )
+
+    with historical_tab:
+        render_historical_tab(model_bundle)
+
+    with live_tab:
+        render_openaq_tab(model_bundle)
+
+    with about_tab:
+        st.subheader("Project information")
+        st.markdown(
+            """
+            **AirCast AI** is a prototype for hourly PM2.5 forecasting in Mumbai.
+
+            - Historical source: XKDR station `site_5112` data supplied as a CSV.
+            - Live source: OpenAQ Powai location `6956`.
+            - Model input: the previous 24 hourly observations for PM2.5, PM10, NO₂, CO, ozone, relative humidity and air temperature.
+            - Forecast horizons: 1, 3, 6, 12 and 24 hours ahead.
+
+            **Important model status:** Until the trained model files are added to the
+            `models/` folder, the application uses a persistence baseline. This
+            carries the latest PM2.5 observation forward and is not a neural model.
+
+            **Live-data limitation:** OpenAQ sensor readings can be delayed. The app
+            displays reading ages and warns when the inputs are stale, partial or
+            unavailable. OpenAQ and XKDR sensor units and station characteristics
+            still require validation before treating cross-source neural forecasts
+            as reliable.
+            """
+        )
+        st.markdown("**Model artefact files expected in `models/`:**")
+        st.code(
+            "models/\n"
+            "├── model_state_dict.pth\n"
+            "├── feature_scaler.pkl\n"
+            "├── target_scaler.pkl\n"
+            "└── metadata.json",
+            language="text",
+        )
+
+
+if __name__ == "__main__":
+    main()

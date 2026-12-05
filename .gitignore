@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Secrets and local configuration
+.streamlit/secrets.toml
+.env
+
+# Local datasets and backups (do not upload large/raw data to GitHub)
+*.csv
+*.xlsx
+*.npz
+*.zip
+
+# Keep the models folder and allow the small trained app artefacts to be added later
+!models/
+!models/README.txt
+!models/*.pth
+!models/*.pkl
+!models/*.joblib
+!models/metadata.json
+
+# OS/editor files
+.DS_Store
+.vscode/
+.idea/
