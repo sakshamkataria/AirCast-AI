@@ -945,46 +945,69 @@ def render_historical_tab(model_bundle: dict | None) -> None:
 # -----------------------------------------------------------------------------
 
 def prepare_model_archive() -> dict:
-    """Extract GRU/MLP artefacts from the repository ZIP, tolerating wrapper folders."""
+    """Extract the current repository ZIP and report exactly what was found."""
     info = {
         "archive_path": str(MODEL_ARCHIVE),
-        "archive_found": MODEL_ARCHIVE.exists(),
-        "archive_size_bytes": MODEL_ARCHIVE.stat().st_size if MODEL_ARCHIVE.exists() else 0,
+        "archive_found": MODEL_ARCHIVE.is_file(),
+        "archive_size_bytes": MODEL_ARCHIVE.stat().st_size if MODEL_ARCHIVE.is_file() else 0,
         "zip_entries": [],
         "extracted_files": [],
+        "model_file_counts": {"GRU": [], "MLP": []},
         "error": None,
     }
-    if not MODEL_ARCHIVE.exists():
+    if not MODEL_ARCHIVE.is_file():
+        info["error"] = "AirCastAI_Models.zip was not found beside app.py in the GitHub repository."
         return info
 
-    MODEL_DIR.mkdir(parents=True, exist_ok=True)
     allowed_files = {"model.pth", "feature_scaler.pkl", "target_scaler.pkl", "metadata.json"}
     try:
+        # Remove previous extraction so the app cannot accidentally use stale files.
+        for model_name in ("GRU", "MLP"):
+            folder = MODEL_DIR / model_name
+            if folder.exists():
+                import shutil
+                shutil.rmtree(folder)
+            folder.mkdir(parents=True, exist_ok=True)
+
         with zipfile.ZipFile(MODEL_ARCHIVE, "r") as archive:
-            members = archive.infolist()
-            info["zip_entries"] = [m.filename for m in members if not m.is_dir()]
+            bad_member = archive.testzip()
+            if bad_member:
+                raise zipfile.BadZipFile(f"Corrupt ZIP member: {bad_member}")
+
+            members = [m for m in archive.infolist() if not m.is_dir()]
+            info["zip_entries"] = [m.filename for m in members]
+
             for member in members:
-                if member.is_dir():
+                # ZIP paths always use '/', including archives created on Windows.
+                parts = [part for part in member.filename.replace("\\", "/").split("/") if part]
+                model_positions = [i for i, part in enumerate(parts) if part.upper() in {"GRU", "MLP"}]
+                if not model_positions:
                     continue
-                # Accept GRU/file, MLP/file, or any wrapper/GRU/file structure.
-                parts = Path(member.filename).parts
-                model_index = next(
-                    (i for i, part in enumerate(parts) if part.upper() in {"GRU", "MLP"}),
-                    None,
-                )
-                if model_index is None or model_index + 1 >= len(parts):
+                model_index = model_positions[-1]
+                if model_index + 1 >= len(parts):
                     continue
                 model_name = parts[model_index].upper()
-                filename = Path(parts[-1]).name
+                filename = parts[-1]
                 if filename not in allowed_files:
                     continue
+
                 destination = MODEL_DIR / model_name / filename
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 with archive.open(member, "r") as source, destination.open("wb") as target:
                     target.write(source.read())
                 info["extracted_files"].append(str(destination.relative_to(APP_DIR)))
+                info["model_file_counts"][model_name].append(filename)
+
+        for model_name in ("GRU", "MLP"):
+            found = set(info["model_file_counts"][model_name])
+            missing = sorted(allowed_files - found)
+            if missing:
+                info.setdefault("archive_model_warnings", {})[model_name] = (
+                    "ZIP is missing: " + ", ".join(missing)
+                )
+
     except zipfile.BadZipFile as exc:
-        info["error"] = f"AirCastAI_Models.zip is not a valid ZIP archive: {exc}"
+        info["error"] = f"AirCastAI_Models.zip is invalid or corrupted: {exc}"
     except Exception as exc:
         info["error"] = f"Model ZIP extraction failed: {type(exc).__name__}: {exc}"
     return info
@@ -1023,7 +1046,7 @@ def main() -> None:
                 missing_names = [name for name in ["GRU", "MLP"] if name not in model_bundles]
                 st.warning(
                     "Only " + ", ".join(model_options) + " loaded. "
-                    + ", ".join(missing_names) + " did not load. See diagnostics below."
+                    + ", ".join(missing_names) + " did not load. See the Model loading report on the main page."
                 )
         else:
             st.warning("No trained model bundles loaded. The app will use the persistence baseline.")
@@ -1065,6 +1088,27 @@ def main() -> None:
         "Choose a data source below. Historical forecasts use your XKDR CSV. "
         "The live panel retrieves the latest available OpenAQ readings from Powai."
     )
+
+    # Keep model diagnostics visible on the main page, not only in the sidebar.
+    with st.expander("Model loading report (GRU and MLP)", expanded=(len(model_bundles) < 2)):
+        st.write("**Archive found:**", archive_info.get("archive_found"))
+        st.write("**Archive size:**", f"{archive_info.get('archive_size_bytes', 0):,} bytes")
+        if archive_info.get("error"):
+            st.error(archive_info["error"])
+        if archive_info.get("archive_model_warnings"):
+            for model_name, warning in archive_info["archive_model_warnings"].items():
+                st.warning(f"{model_name}: {warning}")
+        st.write("**Files extracted from ZIP:**")
+        st.code("\n".join(archive_info.get("extracted_files", [])) or "No model files extracted.")
+        st.write("**Model load results:**")
+        for model_name in ("GRU", "MLP"):
+            status = model_statuses.get(model_name, "No load status returned.")
+            if model_name in model_bundles:
+                st.success(f"{model_name}: {status}")
+            else:
+                st.error(f"{model_name}: {status}")
+        st.write("**ZIP archive entries:**")
+        st.code("\n".join(archive_info.get("zip_entries", [])) or "Archive entries unavailable.")
 
     historical_tab, live_tab, about_tab = st.tabs(
         ["📁 Historical CSV", "📡 OpenAQ live data", "ℹ️ About the project"]
