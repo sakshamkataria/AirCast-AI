@@ -26,6 +26,7 @@ import torch.nn as nn
 
 APP_DIR = Path(__file__).resolve().parent
 MODEL_DIR = APP_DIR / "models"
+MODEL_ARCHIVE = APP_DIR / "AirCastAI_Models.zip"
 TIMEZONE = "Asia/Kolkata"
 OPENAQ_BASE_URL = "https://api.openaq.org/v3"
 OPENAQ_LOCATION_ID = 6956  # Powai, Mumbai - location used during the sensor audit
@@ -66,6 +67,7 @@ class MultiHorizonGRU(nn.Module):
         input_size: int = 7,
         hidden_size: int = 64,
         num_layers: int = 1,
+        fc_size: int = 32,
         dropout: float = 0.2,
         output_size: int = 5,
     ) -> None:
@@ -77,10 +79,10 @@ class MultiHorizonGRU(nn.Module):
             batch_first=True,
         )
         self.fc = nn.Sequential(
-            nn.Linear(hidden_size, 32),
+            nn.Linear(hidden_size, fc_size),
             nn.ReLU(),
             nn.Dropout(dropout),
-            nn.Linear(32, output_size),
+            nn.Linear(fc_size, output_size),
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -317,61 +319,76 @@ def build_window(
 # -----------------------------------------------------------------------------
 
 @st.cache_resource(show_spinner=False)
-def load_model_from_folder(model_folder: str) -> tuple[dict | None, str]:
+def load_model_from_folder(model_folder: str, expected_type: str) -> tuple[dict | None, str]:
+    """Load one of the exported Final_Models/GRU or Final_Models/MLP bundles."""
     folder = Path(model_folder)
     required = [
-        folder / "model_state_dict.pth",
+        folder / "model.pth",
         folder / "feature_scaler.pkl",
         folder / "target_scaler.pkl",
         folder / "metadata.json",
     ]
     missing = [path.name for path in required if not path.exists()]
     if missing:
-        return None, "No trained neural model bundle found. The app will use the persistence baseline."
+        return None, f"{expected_type}: missing files: {', '.join(missing)}"
 
     try:
         metadata = json.loads((folder / "metadata.json").read_text(encoding="utf-8"))
-        if metadata.get("features", FEATURES) != FEATURES:
-            raise ValueError("Model feature order does not match the app's seven features.")
-        if metadata.get("horizons", HORIZONS) != HORIZONS:
+        metadata_type = str(metadata.get("architecture", expected_type)).lower()
+        if metadata_type != expected_type.lower():
+            raise ValueError(
+                f"Folder is {expected_type}, but metadata architecture says {metadata_type}."
+            )
+
+        selected_features = metadata.get("selected_features", metadata.get("features", FEATURES))
+        if list(selected_features) != FEATURES:
+            raise ValueError(
+                f"Model feature order does not match the app. Found: {selected_features}"
+            )
+        if list(metadata.get("horizons", HORIZONS)) != HORIZONS:
             raise ValueError("Model horizons must be [1, 3, 6, 12, 24].")
         if int(metadata.get("sequence_length", SEQUENCE_LENGTH)) != SEQUENCE_LENGTH:
             raise ValueError("Model sequence length must be 24 hours.")
+        if int(metadata.get("input_size", len(FEATURES))) != len(FEATURES):
+            raise ValueError("Model must accept seven input features.")
+        if int(metadata.get("output_size", len(HORIZONS))) != len(HORIZONS):
+            raise ValueError("Model must produce five forecast values.")
 
+        config = metadata.get("config", {})
         feature_scaler = joblib.load(folder / "feature_scaler.pkl")
         target_scaler = joblib.load(folder / "target_scaler.pkl")
 
-        model_type = str(metadata.get("model_type", "gru")).lower()
-        if model_type == "gru":
+        if expected_type.lower() == "gru":
             model = MultiHorizonGRU(
                 input_size=len(FEATURES),
-                hidden_size=int(metadata.get("hidden_size", 64)),
-                num_layers=int(metadata.get("num_layers", 1)),
-                dropout=float(metadata.get("dropout", 0.2)),
+                hidden_size=int(config.get("hidden_size", 64)),
+                num_layers=int(config.get("num_layers", 1)),
+                fc_size=int(config.get("fc_size", 32)),
+                dropout=float(config.get("dropout", 0.2)),
                 output_size=len(HORIZONS),
             )
-        elif model_type == "mlp":
+        elif expected_type.lower() == "mlp":
             model = MultiHorizonMLP(
                 input_size=len(FEATURES),
                 sequence_length=SEQUENCE_LENGTH,
-                hidden1=int(metadata.get("hidden1", 64)),
-                hidden2=int(metadata.get("hidden2", 32)),
-                dropout=float(metadata.get("dropout", 0.1)),
+                hidden1=int(config.get("hidden1", 64)),
+                hidden2=int(config.get("hidden2", 32)),
+                dropout=float(config.get("dropout", 0.1)),
                 output_size=len(HORIZONS),
             )
         else:
-            raise ValueError("metadata.json model_type must be 'gru' or 'mlp'.")
+            raise ValueError("Only GRU and MLP models are supported.")
 
         try:
-            state = torch.load(
-                folder / "model_state_dict.pth", map_location="cpu", weights_only=True
-            )
+            state = torch.load(folder / "model.pth", map_location="cpu", weights_only=True)
         except TypeError:
-            state = torch.load(folder / "model_state_dict.pth", map_location="cpu")
+            state = torch.load(folder / "model.pth", map_location="cpu")
         if isinstance(state, dict) and "model_state_dict" in state:
             state = state["model_state_dict"]
+        if isinstance(state, dict) and "state_dict" in state:
+            state = state["state_dict"]
 
-        model.load_state_dict(state)
+        model.load_state_dict(state, strict=True)
         model.eval()
 
         if getattr(feature_scaler, "n_features_in_", len(FEATURES)) != len(FEATURES):
@@ -381,15 +398,45 @@ def load_model_from_folder(model_folder: str) -> tuple[dict | None, str]:
 
         bundle = {
             "model": model,
-            "model_type": model_type,
+            "model_type": expected_type.lower(),
             "feature_scaler": feature_scaler,
             "target_scaler": target_scaler,
             "metadata": metadata,
         }
-        return bundle, f"Neural model loaded successfully ({model_type.upper()})."
+        return bundle, f"{expected_type.upper()} loaded successfully."
 
     except Exception as exc:
-        return None, f"Model files were found but could not be loaded: {exc}. Using persistence baseline."
+        return None, f"{expected_type.upper()} could not be loaded: {exc}"
+
+
+@st.cache_resource(show_spinner=False)
+def load_available_models(model_root: str) -> tuple[dict, dict]:
+    """Load both final models independently; one may still load if the other fails."""
+    bundles = {}
+    statuses = {}
+    root = Path(model_root)
+    for model_name in ["GRU", "MLP"]:
+        bundle, status = load_model_from_folder(str(root / model_name), model_name)
+        statuses[model_name] = status
+        if bundle is not None:
+            bundles[model_name] = bundle
+    return bundles, statuses
+
+
+def build_model_comparison_table(model_bundles: dict) -> pd.DataFrame:
+    """Read test metrics recorded with each exported final model."""
+    rows = []
+    for model_name, bundle in model_bundles.items():
+        for metric in bundle["metadata"].get("test_metrics", []):
+            rows.append({
+                "Model": model_name,
+                "Horizon": f"+{metric.get('Horizon')}h",
+                "Test samples": metric.get("Samples"),
+                "MAE (µg/m³)": metric.get("MAE"),
+                "RMSE (µg/m³)": metric.get("RMSE"),
+                "R²": metric.get("R2"),
+            })
+    return pd.DataFrame(rows)
 
 
 def predict_five_horizons(
@@ -896,6 +943,29 @@ def render_historical_tab(model_bundle: dict | None) -> None:
 
 
 # -----------------------------------------------------------------------------
+# Model archive extraction
+# -----------------------------------------------------------------------------
+
+def prepare_model_archive() -> None:
+    """Extract the user-uploaded model bundle ZIP into models/ at app startup."""
+    if not MODEL_ARCHIVE.exists():
+        return
+
+    MODEL_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        with zipfile.ZipFile(MODEL_ARCHIVE, "r") as archive:
+            # The project-generated archive contains only GRU/ and MLP/ folders.
+            # Reject paths that could write outside the models directory.
+            for member in archive.infolist():
+                member_path = Path(member.filename)
+                if member_path.is_absolute() or ".." in member_path.parts:
+                    raise ValueError("The model ZIP contains an unsafe file path.")
+            archive.extractall(MODEL_DIR)
+    except zipfile.BadZipFile as exc:
+        raise RuntimeError("AirCastAI_Models.zip is not a valid ZIP archive.") from exc
+
+
+# -----------------------------------------------------------------------------
 # Main page
 # -----------------------------------------------------------------------------
 
@@ -903,14 +973,31 @@ def main() -> None:
     st.title("🌫️ AirCast AI")
     st.caption("Hourly PM2.5 forecasting dashboard | Mumbai")
 
-    model_bundle, model_status = load_model_from_folder(str(MODEL_DIR))
+    try:
+        prepare_model_archive()
+    except Exception as exc:
+        st.error(f"Could not prepare the uploaded model archive: {exc}")
+
+    model_bundles, model_statuses = load_available_models(str(MODEL_DIR))
+    model_bundle = None
     with st.sidebar:
         st.header("AirCast AI")
         st.caption("Data source and model status")
-        if model_bundle:
-            st.success(model_status)
+        if model_bundles:
+            default_index = 0 if "GRU" in model_bundles else 0
+            selected_model_name = st.selectbox(
+                "Forecasting model",
+                options=list(model_bundles.keys()),
+                index=default_index,
+                help="Choose the final GRU or MLP model. Both use the same input features and forecast horizons.",
+            )
+            model_bundle = model_bundles[selected_model_name]
+            st.success(f"{selected_model_name} model loaded successfully")
+            st.caption("Available models: " + ", ".join(model_bundles.keys()))
         else:
-            st.info(model_status)
+            st.warning("No trained model bundles loaded. The app will use the persistence baseline.")
+            for name, status in model_statuses.items():
+                st.caption(status)
         st.markdown("---")
         st.markdown("**Forecast horizons**")
         st.write("+1, +3, +6, +12 and +24 hours")
@@ -943,9 +1030,14 @@ def main() -> None:
             - Model input: the previous 24 hourly observations for PM2.5, PM10, NO₂, CO, ozone, relative humidity and air temperature.
             - Forecast horizons: 1, 3, 6, 12 and 24 hours ahead.
 
-            **Important model status:** Until the trained model files are added to the
-            `models/` folder, the application uses a persistence baseline. This
-            carries the latest PM2.5 observation forward and is not a neural model.
+            **Model selection:** The sidebar lets you choose either the final GRU or
+            final MLP model. Both models use 24 hours of seven-feature input and
+            directly predict PM2.5 at +1, +3, +6, +12 and +24 hours. If neither
+            model bundle is present or loads successfully, the app uses a clearly
+            labelled persistence baseline.
+
+            To install both trained models, upload `AirCastAI_Models.zip` to the
+            repository root. The app extracts its `GRU/` and `MLP/` folders at startup.
 
             **Live-data limitation:** OpenAQ sensor readings can be delayed. The app
             displays reading ages and warns when the inputs are stale, partial or
@@ -957,12 +1049,22 @@ def main() -> None:
         st.markdown("**Model artefact files expected in `models/`:**")
         st.code(
             "models/\n"
-            "├── model_state_dict.pth\n"
-            "├── feature_scaler.pkl\n"
-            "├── target_scaler.pkl\n"
-            "└── metadata.json",
+            "├── GRU/\n"
+            "│   ├── model.pth\n"
+            "│   ├── feature_scaler.pkl\n"
+            "│   ├── target_scaler.pkl\n"
+            "│   └── metadata.json\n"
+            "└── MLP/\n"
+            "    ├── model.pth\n"
+            "    ├── feature_scaler.pkl\n"
+            "    ├── target_scaler.pkl\n"
+            "    └── metadata.json",
             language="text",
         )
+        comparison = build_model_comparison_table(model_bundles)
+        if not comparison.empty:
+            st.markdown("#### Final model test performance")
+            st.dataframe(comparison, hide_index=True, use_container_width=True)
 
 
 if __name__ == "__main__":
