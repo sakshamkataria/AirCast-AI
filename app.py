@@ -1036,9 +1036,19 @@ def render_openaq_tab(model_bundle: dict | None) -> None:
     st.subheader("24-hour model input window (XKDR training units)")
     st.dataframe(live_window, use_container_width=True)
 
-    last_pm25 = audit.loc[
-        audit["Feature"] == "PM2.5", "Converted latest value"
-    ].iloc[0]
+    # Keep the lookup aligned with the audit column created in
+    # fetch_openaq_window(): "Latest converted value".
+    pm25_audit_rows = audit.loc[audit["Feature"] == "PM2.5"]
+    if pm25_audit_rows.empty:
+        st.error("The OpenAQ audit did not return a PM2.5 sensor row.")
+        return
+    if "Latest converted value" not in audit.columns:
+        st.error(
+            "The OpenAQ audit is missing the 'Latest converted value' column. "
+            "Please refresh the readings or check the application logs."
+        )
+        return
+    last_pm25 = pm25_audit_rows["Latest converted value"].iloc[0]
 
     if last_pm25 is None or pd.isna(last_pm25):
         last_pm25 = (
